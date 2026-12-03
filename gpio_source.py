@@ -5,8 +5,8 @@ The kernel timestamps each rising edge in its IRQ handler (ns, CLOCK_MONOTONIC)
 and buffers the events. drain() does a non-blocking read of that buffer once
 per main-loop tick. No thread, no queue, no locks.
 
-Buffer check: max flow 0.8 L/min * K=98 -> ~78 Hz, so even a 20 ms tick
-only collects 1-2 events. The kernel buffer holds far more than that.
+Buffer check: 100 % PWM gives ~90 Hz, so a 20 ms tick collects 1-2 events.
+The request asks for a 1024-event buffer (~10 s of pulses).
 
 Requires the libgpiod v2 Python binding (gpiod.__version__ >= 2).
 """
@@ -23,7 +23,7 @@ except ImportError:
              "On the Pi: source ~/flowenv/bin/activate, then pip install -r requirements.txt")
 
 BIAS = {
-    "disabled": Bias.DISABLED,   # use with BSS138 board (it has its own pull-up)
+    "disabled": Bias.DISABLED,   # external pull-up on the line (1N5817 + resistor to 3.3 V, or a BSS138 board)
     "pull-up": Bias.PULL_UP,
     "pull-down": Bias.PULL_DOWN,
 }
@@ -32,13 +32,17 @@ BIAS = {
 class GpioEdgeSource:
     def __init__(self, chip="/dev/gpiochip0", line=16, bias="disabled"):
         self.line = line
-        self.req = gpiod.request_lines(
-            chip,
+        kw = dict(
             consumer="flow-sensor",
             # event clock defaults to MONOTONIC, same clock as time.monotonic_ns()
             config={line: gpiod.LineSettings(edge_detection=Edge.RISING,
                                              bias=BIAS[bias])},
         )
+        try:
+            # room for ~10 s of pulses, so a stalled tick never drops edges
+            self.req = gpiod.request_lines(chip, event_buffer_size=1024, **kw)
+        except TypeError:                     # older binding without the argument
+            self.req = gpiod.request_lines(chip, **kw)
 
     def start(self):
         """Kept for interface compatibility; edges are captured from request_lines on."""
