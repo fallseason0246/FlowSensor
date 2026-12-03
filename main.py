@@ -4,9 +4,10 @@ main.py - 1 ms main loop: read edges -> compute flow -> log to CSV.
 Usage:
   Simulation (any PC, virtual clock, finishes in seconds):
     python3 main.py --sim
-  Hardware (Raspberry Pi 4, GPIO16):
-    python3 main.py --gpio --duration 20
-    python3 main.py --gpio --bias pull-up      # direct loopback, no BSS138
+  Hardware (Raspberry Pi 4):
+    python3 main.py --gpio --sensor cold --duration 20     # GPIO16
+    python3 main.py --gpio --sensor hot  --duration 20     # GPIO26
+    python3 main.py --gpio --bias pull-up                  # no external pull-up on the signal line
 
 Output (in data/, created if missing):
   data/flow_<mode>_<time>.csv   one row per 1 ms tick
@@ -20,7 +21,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from flow_core import FlowEstimator, NS_PER_S, K_HZ_PER_LPM, MIN_INTERVAL_S, TIMEOUT_S
+from flow_core import FlowEstimator, NS_PER_S, MIN_INTERVAL_S, TIMEOUT_S, SENSORS, FIR_PULSES, sensor_params
 
 LOOP_NS = 1_000_000   # 1 ms
 DATA_DIR = Path(__file__).resolve().parent / "data"   # independent of cwd
@@ -107,18 +108,25 @@ def main():
     mode.add_argument("--gpio", action="store_true")
     ap.add_argument("--duration", type=float, default=None, help="seconds; gpio default 20")
     ap.add_argument("--chip", default="/dev/gpiochip0") 
-    ap.add_argument("--line", type=int, default=16)
+    ap.add_argument("--sensor", choices=sorted(SENSORS), default="cold",
+                    help="flow sensor preset: GPIO + K (cold = GPIO16, hot = GPIO26)")
+    ap.add_argument("--line", type=int, default=None, help="flow sensor GPIO (default: from --sensor)")
     ap.add_argument("--bias", default="disabled",
                     choices=["disabled", "pull-up", "pull-down"])
-    ap.add_argument("--k", type=float, default=K_HZ_PER_LPM, help="Hz per L/min")
-    ap.add_argument("--window", type=float, default=0.200, help="FIR window, s")
+    ap.add_argument("--k", type=float, default=None,
+                    help="constant K, Hz per L/min (default: from --sensor; replaces the hot K table)")
+    ap.add_argument("--window", type=float, default=0.200, help="FIR time window, s (only with --fir-pulses 0)")
+    ap.add_argument("--fir-pulses", type=int, default=FIR_PULSES, help="FIR over the last N pulse intervals (0 = time window)")
     ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S, help="glitch threshold, s")
     ap.add_argument("--timeout", type=float, default=TIMEOUT_S, help="zero-flow timeout, s")
     ap.add_argument("--out", default=None, help="CSV file name prefix (still saved in data/)")
     args = ap.parse_args()
+    sp = sensor_params(args.sensor, args.line, None, args.k)
+    args.line, args.k = sp["line"], sp["k"]
 
     est = FlowEstimator(k_hz_per_lpm=args.k, fir_window_s=args.window,
-                        min_interval_s=args.min_interval, timeout_s=args.timeout)
+                        min_interval_s=args.min_interval, timeout_s=args.timeout,
+                        fir_pulses=args.fir_pulses, k_table=None if args.sim else sp["k_table"])
 
     if args.sim:
         header, rows, edge_log = run_sim(est, args)
