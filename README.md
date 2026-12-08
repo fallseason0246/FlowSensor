@@ -1,4 +1,8 @@
-# FlowSensor — flow sensors and pump loops (cold GPIO16 / hot GPIO26)
+# FlowSensor — hot/cold mixing rig: flow loops, mix-temperature loop, PiTFT UI
+
+Two pumps (hot / cold) feed one outlet. Each pump has a 50 Hz flow loop (`flow_control.py`); on top of them a 5 Hz
+temperature loop (`temp_control.py`) sets the hot/cold split so the outlet reaches the set temperature, and
+`pitft_ui.py` shows it all on the PiTFT. Quick look without hardware: `python pitft_ui.py --sim --demo`.
 
 Sensor: low-flow Hall water flow sensor, 1/4" quick connect, range 0.05–0.8 L/min (50–800 mL/min), DC 5 V / ≤10 mA, ≤0.35 MPa, liquid ≤60 °C, XH-3P / XH-2P connectors.
 Conversion: F = K × Q (Hz, Q in L/min) => Q [mL/min] = 1000 / (K × t), where t is the interval between two rising edges (s).
@@ -20,22 +24,24 @@ Flow and temperature run as two processes. The flow process owns the pumps and t
 the 50 Hz flow loops; the temperature / UI process sends flow targets over a local TCP socket.
 
 ```
- temperature / UI process (teammate)                flow process: python3 flow_control.py serve
+ temperature / UI process: python3 pitft_ui.py      flow process: python3 flow_control.py serve
  ┌───────────────────────────────┐   JSON lines   ┌──────────────────────────────────────────────────┐
- │ temperature.py  PT1000 x3     │  127.0.0.1:5725│ FlowServer      set / state / reset / stop / ping │
- │ temperature loop (~5 Hz)      │◀─────────────▶│ FlowController  50 Hz thread, watchdog, CSV log   │
- │  └ flow_client.FlowClient     │                │  FlowLoop x2    mode machine, feed-forward + PI   │
- │ PiTFT UI                      │                │   ├ gpio_source.GpioEdgeSource  kernel edge times │
- └───────────────────────────────┘                │   ├ flow_core.FlowEstimator     last 5 pulses     │
-                                                  │   └ pump_pwm.PumpPwm            sysfs PWM 20 kHz  │
-                                                  └──────────────────────────────────────────────────┘
+ │ pitft_ui.py  PiTFT, touch,    │  127.0.0.1:5725│ FlowServer      set / state / reset / stop / ping │
+ │              4 GPIO buttons   │◀─────────────▶│ FlowController  50 Hz thread, watchdog, CSV log   │
+ │ temp_control.TempController   │                │  FlowLoop x2    mode machine, feed-forward + PI   │
+ │  5 Hz: ratio FF + PI, safety  │                │   ├ gpio_source.GpioEdgeSource  kernel edge times │
+ │  ├ temperature.py  PT1000 x3  │                │   ├ flow_core.FlowEstimator     last 5 pulses     │
+ │  └ flow_client.FlowClient     │                │   └ pump_pwm.PumpPwm            sysfs PWM 20 kHz  │
+ └───────────────────────────────┘                └──────────────────────────────────────────────────┘
  calibration / analysis tools (one sensor, no server): main.py, count_pulse.py, step_response.py,
  analyze_step.py, plot_flow.py          all outputs go to data/ (CSV, PNG, JSON run settings)
 ```
 
 - `flow_core.py` holds every flow parameter (K, glitch threshold, FIR length, timeout, cold/hot presets); `flow_control.py`
   holds every control parameter (`LOOPS`: Kc, Ti, PWM→Q table, OPEN/CLOSED thresholds, purge and fault limits).
-- Pins: flow uses GPIO12/13 (PWM) and GPIO16/26 (sensors); temperature uses GPIO19/20/21 (SPI) and GPIO4/5/6 (chip selects). Keep them apart.
+- `temp_control.py` holds every temperature-loop parameter (`KC_NORM`, `TI_S`, setpoint and flow limits, `MIX_MAX_C`).
+- Pins: flow uses GPIO12/13 (PWM) and GPIO16/26 (sensors); temperature uses GPIO19/20/21 (SPI) and GPIO4/5/6 (chip selects);
+  the PiTFT uses SPI0 (GPIO7–11), GPIO24/25 and its buttons GPIO17/22/23/27. Keep them apart.
 - Only the flow process touches the pumps. Do not run `step_response.py` or the count scripts while `flow_control.py serve` is running.
 
 ## Files
@@ -47,6 +53,8 @@ the 50 Hz flow loops; the temperature / UI process sends flow targets over a loc
 | core | `pump_pwm.py` | `PumpPwm`: sysfs hardware PWM (pwmchip0, 20 kHz), keeps the duty file open, writes only on change, `close()` always leaves duty 0 |
 | control | `flow_control.py` | Flow process: `FlowLoop` (OFF / PURGE / OPEN / CLOSED / FAULT, feed-forward + PI), `FlowController` (50 Hz thread, watchdogs, CSV log), `FlowServer`; CLI `serve`, `status`, `test`, `selftest` |
 | control | `flow_client.py` | `FlowClient` for the temperature / UI process (standard library only) |
+| control | `temp_control.py` | Mix-temperature loop: `TempLoop` (ratio feed-forward + PI, one-pump modes), `TempController` (5 Hz thread, safety, CSV log), `SimRig` (simulated rig for `--sim`); CLI `run`, `step`, `plot`, `selftest` |
+| UI | `pitft_ui.py` | PiTFT 320×240 demo UI: drag a thermometer to set the temperature, live marker, REACHED / HEATING status, flows; touch / buttons / keyboard; framebuffer or window output |
 | core | `sim_source.py` | Simulated pulses for `--sim`: 300 → 150 → 60 → 0 → ramp 0→300 mL/min, pump ripple, interval jitter, 10 glitches |
 | core | `temperature.py` + `temp_cal.json` | Three PT1000 / MAX31865 probes (hot, cold, mix), calibration, fault latching; see its docstring |
 | tool | `main.py` | 1 ms loop for one sensor; writes `data/flow_*.csv` (per ms) and `data/edges_*.csv` (per edge) |
@@ -161,6 +169,106 @@ Safety: no `set` / `ping` for 2 s → both targets 0; control thread silent for 
 Ctrl-C, SIGTERM, an exception in the control thread and normal exit all write PWM 0.
 Run the temperature loop at least 5× slower than the flow loop (5 Hz suggested), so the flow loop has settled (t95 ≈ 0.4–0.6 s) between temperature updates.
 
+## Mix-temperature closed loop (temp_control.py)
+
+Every 0.2 s: read T_hot / T_cold / T_mix → hot share r of the total flow → flow targets for the flow process.
+
+```
+r_ff = (T_set − T_cold) / (T_hot − T_cold)                 mixing model: gets close on its own
+r    = r_ff + Kc·e + I,  Kc = KC_NORM / (T_hot − T_cold)     PI removes the rest (heat loss, flow error, probe offsets)
+Q_hot = r · Q_total,  Q_cold = (1 − r) · Q_total            outlet flow stays at Q_total when T_set changes
+```
+
+The PI acts on a filtered setpoint (`SP_TAU_S`) while the feed-forward takes the raw one, so setpoint steps do not overshoot.
+r is limited so neither pump drops below its minimum flow (hot 64, cold 83 mL/min, from `flow_control.LOOPS`); with
+Q_total = 300 and 40 / 20 °C tanks both pumps together reach about 24–34 °C. Outside that:
+
+| Mode | When | Targets |
+|---|---|---|
+| IDLE | not running | 0 / 0 (keep-alive still sent) |
+| MIX | both pumps can share the flow | r·Q_total / (1−r)·Q_total, PI active |
+| COLD_ONLY | T_set below what the minimum hot flow allows (hysteresis) | hot 0, cold Q_total |
+| HOT_ONLY | T_set above what the minimum cold flow allows (hysteresis) | hot Q_total, cold 0 |
+| FAULT | latched temperature fault, reading older than 1 s, T_mix > `MIX_MAX_C` (48 °C), a flow loop in FAULT, flow process not reachable | 0 / 0 until reset |
+
+The PI is frozen while a pump is in PURGE (its 100 % start-up kick) and for `HOLD_S` (2 s) after it. One invalid temperature
+sample holds the last targets; three in a row latch a fault in `temperature.py`, which stops the pumps here.
+
+```bash
+python3 temp_control.py selftest                                    # no hardware: ratio math, modes, faults, closed loop on the sim
+python  temp_control.py run --sim --fast --steps 30 34 27 --dwell 40 # simulated rig, virtual clock, finishes in seconds
+python3 flow_control.py serve                                       # Pi, terminal 1
+python3 temp_control.py run --setpoint 32 --flow 300                # Pi, terminal 2 (headless, Ctrl-C stops the pumps)
+python3 temp_control.py run --steps 30 34 30 --dwell 60             # setpoint steps, prints settle time / overshoot / error
+python3 temp_control.py step --ratio 0.3 0.6 0.3 --dwell 40         # open-loop ratio steps: theta, tau, suggested KC_NORM / TI_S
+python3 temp_control.py plot                                        # re-plot the latest data/tempctl_*.csv
+```
+
+Every run writes `data/tempctl_<sim|rig>_<time>.csv` (per tick: T_set, temperatures, r_ff, r, integral, flow targets and
+measurements, modes, fault, warnings) and a PNG. `--cold-temp 21.4` runs without the COLD probe (same as `temperature.py set-cold`).
+
+**Tuning.** `KC_NORM = 0.8`, `TI_S = 4.0` are a conservative first guess (probe τ ≈ 3 s, dead time ≈ 1 s assumed). On the
+rig, run `step` (first segment is warm-up) and copy the suggested `KC_NORM` / `TI_S` / `SP_TAU_S` to the top of
+`temp_control.py`. Gain/span near 1.0 means the mixing model holds; well below 1.0 means large heat loss or flow error.
+
+Simulation (`data/tempctl_sim_example.*`; 40 / 20 °C tanks, hot tank cooling 0.3 °C/min, 2.5 s probe lag, 2 mL tee→probe,
+heat loss ≈ 4 %, pump table errors +6 % / −3 %, −12 % when both share the outlet):
+
+| T_set (°C) | Settle ±0.5 °C (s) | Overshoot (°C) | Error, last 30 % (°C) | Without PI |
+|---|---|---|---|---|
+| 30 (from start) | 8.4 | 0.05 | −0.004 ± 0.022 | −0.33 |
+| 34 | 5.2 | 0.08 | +0.006 ± 0.015 | −0.41 |
+| 27 | 5.2 | 0.15 | −0.010 ± 0.014 | −0.47 |
+| 24 | 5.2 | 0.01 | +0.004 ± 0.017 | |
+| 38 (HOT_ONLY: above the MIX range) | 8.0 | 0.42 | +0.33 (= T_hot minus loss) | |
+
+The simulated plant is a model, not a measurement: the real probe lag, transport delay and heat loss still need the `step` run.
+
+## PiTFT demo (pitft_ui.py)
+
+![PiTFT UI](data/pitft_ui_example.png)
+
+**Drag the thermometer to set the temperature.** Put a finger (or the mouse) anywhere on the left column and slide:
+the yellow handle follows in 0.5 °C steps over 15–45 °C, the right side shows "set to … ?", and the target is applied
+when you let go. The liquid column and the purple marker are the outlet temperature T_mix; they glide up or down as the
+rig gets there. The green strip beside the tube is the range both pumps together can mix right now.
+
+Right side: T_mix in big digits, the target, then the status and a progress bar from where T_mix was when the target was set:
+
+| Status | Meaning |
+|---|---|
+| HEATING ▲ / COOLING ▼ | on the way; how many °C are left |
+| REACHED ✓ | T_mix within ±0.5 °C of the target (bar full, green) |
+| LIMIT | the target is outside what the rig can mix (beyond the green strip, or above the hot tank) |
+| STOPPED | not running, press RUN |
+| FAULT | red banner with the reason; the pumps are already off, RESET clears it |
+
+Below: tank temperatures, measured flow per pump (`purge` while a pump starts), total flow and hot share.
+
+| Input | Target temperature | Total flow | Run / stop / reset | Quit |
+|---|---|---|---|---|
+| Touch / mouse | drag the thermometer | `Q−` `Q+` (20 mL/min) | `RUN` / `STOP` / `RESET` | – |
+| PiTFT buttons | GPIO17 +0.5 °C, GPIO22 −0.5 °C | – | GPIO23 | GPIO27 |
+| Keyboard (window) | ↑ ↓ | ← → | Space, `r` = reset | `q`, Esc |
+
+```bash
+python  pitft_ui.py --sim                 # any PC: simulated rig in a window; `f` opens the MIX probe to show the fault path
+python  pitft_ui.py --sim --demo 20       # self-running demo: setpoint 30 → 34 → 27 → 32 → 25 °C, every 20 s
+python3 flow_control.py serve             # Pi, terminal 1: pumps
+python3 pitft_ui.py --fb                  # Pi, terminal 2: on the PiTFT
+python3 pitft_ui.py --fb --demo 30        # same, self-running (dragging the thermometer takes over)
+python3 pitft_ui.py --sim --fb            # PiTFT without the rig
+```
+
+- `--fb` writes frames straight to the framebuffer (16 or 32 bpp, found by driver name, else `/dev/fb1`), so it works with
+  pygame 2 on Bookworm where SDL has no fbcon driver. Give the device to override: `--fb /dev/fb0`.
+- Touch is read from `/dev/input/touchscreen` (evdev, no extra package). Handle not following the finger: run with `--touch-debug`,
+  then add `--touch-swap` / `--touch-flip-x` / `--touch-flip-y`, or set `touch-swapxy` / `touch-invx` in the PiTFT overlay.
+- If the text console is on the PiTFT it draws over the UI; move it to HDMI with `fbcon=map:10` in `/boot/firmware/cmdline.txt`.
+- Exit with GPIO27, `q`, Ctrl-C or SIGTERM: the pumps are always stopped first (and the flow process stops them anyway
+  2 s after the UI goes silent).
+- The temperature loop logs to `data/tempctl_*.csv` while the UI runs, same as `temp_control.py run`.
+
 ## Dependencies
 
 Python dependencies are listed in `requirements.txt`; install them in a virtual environment (Debian / Raspberry Pi OS):
@@ -182,7 +290,9 @@ python3 -c "import gpiod; print(gpiod.__version__)"
 
 - The user must be in the `gpio` group (check with `groups`; if not, `sudo usermod -aG gpio $USER` and log in again).
 - The Pi 4 40-pin header GPIO is `/dev/gpiochip0`; confirm with `gpioinfo`.
-- Simulation mode only needs numpy and matplotlib and also runs on Windows / Mac.
+- Simulation mode only needs numpy and matplotlib and also runs on Windows / Mac; `pitft_ui.py` also needs pygame (`pygame-ce`).
+- `temperature.py` needs the pigpio daemon (`sudo pigpiod`); the PiTFT buttons use gpiod, so they do not need it.
+- `flowsensor_offline.tar.gz` predates the UI and has no pygame or pigpio wheels.
 
 ## Simulation model vs measurement
 
