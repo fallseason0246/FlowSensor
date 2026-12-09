@@ -2,35 +2,41 @@
 step_response.py - pump PWM steps + synchronized flow logging, to measure dead time and time constant.
 
 Drives one pump (TB6612FNG + hardware PWM) through a given PWM sequence while reading
-the flow sensor every 1 ms. Afterwards each step is fitted with the two-point method
-(28.3% / 63.2%) to a first-order-plus-dead-time model:
+the flow sensor every 1 ms. Afterwards each step is fitted by least squares
+(analyze_step.fit) to a first-order-plus-dead-time model:
   theta dead time, tau time constant, steady flow before/after, gain
 The fit uses the FIR-filtered flow (what the controller actually sees),
 so theta includes both the pump lag and the FIR window delay.
 
 Usage:
-  python3 step_response.py --pwm1 30 2 --pwm2 60 2 --pwm3 30 2          # hardware (Pi)
-  python  step_response.py --pwm1 30 2 --pwm2 60 2 --pwm3 30 2 --sim    # simulation on a PC
+  python3 step_response.py --sensor cold --pwm1 60 3 --pwm2 50 4 --pwm3 70 4        # hardware (Pi)
+  python3 step_response.py --sensor hot  --pwm1 60 3 --pwm2 50 4 --pwm3 70 4
+  python  step_response.py --pwm1 60 3 --pwm2 50 4 --pwm3 70 4 --sim                 # simulation on a PC
   Each segment is --pwmN <duty%> <seconds>, run in increasing N. The pump is off
   before the first segment and after the last.
-  Use the first segment as warm-up (e.g. --pwm1 30 3); the fit for a step from standstill is unreliable.
+  Use the first segment as warm-up (e.g. --pwm1 60 3); steps from standstill, or from a
+  segment that had no pulses (sensor not started yet), are not used.
   Ctrl-C stops the pump at any time; data collected so far is still saved and fitted.
 
-Wiring (defaults; override with arguments if yours differs):
-  PWMA -> GPIO12 (hardware PWM channel 0, --pwm-channel 0); second pump on GPIO13 (--pwm-channel 1)
-  AIN1 -> GPIO5   AIN2 -> GPIO6   STBY -> GPIO26   (-1 = pin is hard-wired, not driven)
-  Flow sensor signal -> GPIO16 (through BSS138)
+Loops (--sensor picks the pair and K from flow_core.SENSORS; --line/--pwm-channel/--k override):
+  cold: pump PWM channel 0 (GPIO12, pin 32) + flow sensor GPIO16 (pin 36), K = 232
+  hot : pump PWM channel 1 (GPIO13, pin 33) + flow sensor GPIO26 (pin 37), K from HOT_K_TABLE
+  STBY / AIN1 / AIN2 are hard-wired by default (-1). Do not use GPIO4/5/6 here: they are the
+  MAX31865 chip selects in temperature.py.
+  Flow sensor signal: 1N5817 (cathode to sensor) + pull-up to 3.3 V, --bias disabled.
   /boot/firmware/config.txt needs: dtoverlay=pwm-2chan,pin=12,func=4,pin2=13,func2=4
 
 Output (in data/):
   step_<mode>_<time>.csv        one row per 1 ms: duty, q_raw, q_fir ...
   step_edges_<mode>_<time>.csv  one row per rising edge (accepted or rejected as glitch)
   step_<mode>_<time>.png        flow + duty plot, with the 28.3% / 63.2% points of each step
-  step_log.csv                  one fit result per step, appended across runs
+  step_<mode>_<time>.json       run settings: sensor, GPIO, PWM channel, K, glitch threshold ...
+  step_log.csv                  one fit result per step, appended across runs (mode = gpio/<sensor>)
 """
 
 import argparse
 import csv
+import json
 import math
 import re
 import sys
@@ -38,7 +44,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from flow_core import FlowEstimator, NS_PER_S, K_HZ_PER_LPM, MIN_INTERVAL_S, TIMEOUT_S
+from flow_core import (FlowEstimator, NS_PER_S, MIN_INTERVAL_S, TIMEOUT_S, SENSORS, FIR_PULSES,
+                       sensor_params, check_pairing)
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 STEP_LOG = DATA_DIR / "step_log.csv"
@@ -50,47 +57,6 @@ MIN_DELTA = 10.0         # skip fit if steady-state change is below this (mL/min
 # ======================================================================
 # Hardware: hardware PWM (sysfs) + TB6612 direction / STBY pins (libgpiod)
 # ======================================================================
-class SysfsPwm:
-    def __init__(self, chip, channel, freq_hz):
-        self.base = Path(f"/sys/class/pwm/pwmchip{chip}")
-        self.ch = self.base / f"pwm{channel}"
-        if not self.base.exists():
-            sys.exit(f"{self.base} not found. Add this line to /boot/firmware/config.txt\n"
-                     f"  dtoverlay=pwm-2chan,pin=12,func=4,pin2=13,func2=4\nthen reboot")
-        if not self.ch.exists():
-            (self.base / "export").write_text(str(channel))
-        # after export, udev needs a moment to make the files writable by the gpio group
-        deadline = time.monotonic() + 2.0
-        while not all(os_access(self.ch / f) for f in ("period", "duty_cycle", "enable")):
-            if time.monotonic() > deadline:
-                sys.exit(f"No write access to {self.ch}: add the user to the gpio group, or run with sudo")
-            time.sleep(0.02)
-        self.period = int(round(1e9 / freq_hz))
-        if int((self.ch / "period").read_text()) > 0:
-            self._w("duty_cycle", 0)          # zero duty first so the new period is never below the old duty
-        self._w("period", self.period)
-        self._w("duty_cycle", 0)
-        self._w("enable", 1)
-
-    def _w(self, name, val):
-        (self.ch / name).write_text(str(val))
-
-    def set_duty(self, pct):
-        self._w("duty_cycle", int(self.period * pct / 100))
-
-    def close(self):
-        try:
-            self._w("duty_cycle", 0)
-            self._w("enable", 0)
-        except OSError:
-            pass
-
-
-def os_access(path):
-    import os
-    return os.access(path, os.W_OK)
-
-
 class TB6612:
     """Direction pins + STBY. IN1/IN2 = H/L is forward; PWM=0 is short brake; on close STBY goes low (outputs hi-Z)."""
 
@@ -134,7 +100,8 @@ class HardwareIO:
         self.src = self.drv = self.pwm = None
         self.src = GpioEdgeSource(chip=args.chip, line=args.line, bias=args.bias)
         self.drv = TB6612(args.chip, args.in1, args.in2, args.stby, args.reverse)
-        self.pwm = SysfsPwm(args.pwm_chip, args.pwm_channel, args.hz)
+        from pump_pwm import PumpPwm
+        self.pwm = PumpPwm(args.pwm_channel, chip=args.pwm_chip, freq_hz=args.hz)
         self.drv.enable()          # duty is still 0, so the pump does not run yet
         self.src.start()
 
@@ -272,11 +239,14 @@ def run(io, sched, est):
 
 
 # ======================================================================
-# Two-point fit: first-order lag + dead time
+# Least-squares fit: first-order lag + dead time (same fit as analyze_step.py)
 # ======================================================================
 def fit_steps(rows, steps):
+    import numpy as np
+    from analyze_step import fit as ls_fit
     t = [float(r[0]) for r in rows]
     q = [float(r[4]) for r in rows]          # q_fir
+    ta, qa = np.array(t), np.array(q)
     t_last = t[-1] if t else 0.0
 
     def steady(a, b):
@@ -294,37 +264,26 @@ def fit_steps(rows, steps):
              "seg_s": end - tc, "q_from": y0, "q_to": y1,
              "gain": dq / (d1 - d0) if d1 != d0 else float("nan"),
              "theta": None, "tau": None, "t28": None, "t63": None, "note": ""}
+        if i > 0 and d0 > 0 and y0 < 1:
+            r["note"] = "previous segment had no pulses (sensor not started), not fitted"
+            results.append(r)
+            continue
         if math.isnan(dq) or abs(dq) < MIN_DELTA:
             r["note"] = "change too small, not fitted"
             results.append(r)
             continue
-        t28 = t63 = None
-        for tt, qq in zip(t, q):
-            if tt < tc:
-                continue
-            if tt > end:
-                break
-            frac = (qq - y0) / dq
-            if t28 is None and frac >= 0.283:
-                t28 = tt
-            if frac >= 0.632:
-                t63 = tt
-                break
-        if t28 is None or t63 is None:
-            r["note"] = "never reached 63.2%: segment too short or bad signal"
-        else:
-            tau = 1.5 * (t63 - t28)
-            theta = (t63 - tc) - tau
-            notes = []
-            if d0 == 0:
-                notes.append("from standstill: reading waits for the first two pulses, theta/tau not pump dynamics")
-            if d1 == 0:
-                notes.append("pump stop: drop is set by the zero-flow timeout")
-            if theta < 0:
-                notes.append("theta<0: not first-order, check the plot")
-            if r["seg_s"] < max(theta, 0) + 4 * tau:
-                notes.append("segment too short, not fully settled")
-            r.update(theta=theta, tau=tau, t28=t28, t63=t63, note="; ".join(notes))
+        m = (ta >= tc) & (ta <= end)
+        theta, tau, _ = ls_fit(ta[m] - tc, qa[m], y0, y1)
+        notes = []
+        if d0 == 0:
+            notes.append("from standstill: reading waits for the first two pulses, theta/tau not pump dynamics")
+        if d1 == 0:
+            notes.append("pump stop: drop is set by the zero-flow timeout")
+        if r["seg_s"] < theta + 4 * tau:
+            notes.append("segment too short, not fully settled")
+        r.update(theta=theta, tau=tau,
+                 t28=tc + theta + tau * -math.log(1 - 0.283), t63=tc + theta + tau,
+                 note="; ".join(notes))
         results.append(r)
     return results
 
@@ -353,7 +312,7 @@ def plot(rows, steps, results, png, title, extra_name):
         import matplotlib.pyplot as plt
     except ImportError:
         print("matplotlib not installed, skipping plot")
-        return
+        return False
     t = [float(r[0]) for r in rows]
     fig, ax = plt.subplots(figsize=(12, 6))
     ax.plot(t, [float(r[3]) for r in rows], color="#9aa5b1", lw=0.7, label="raw (single interval)")
@@ -411,24 +370,33 @@ def parse_args():
         ap.add_argument(f"--pwm{n}", nargs=2, type=float, metavar=("DUTY%", "SECONDS"),
                         required=True, help=f"segment {n}: duty %% and duration in s")
     ap.add_argument("--sim", action="store_true", help="simulation, no hardware")
+    ap.add_argument("--sensor", choices=sorted(SENSORS), default="cold",
+                    help="loop preset: pump PWM channel + flow sensor GPIO + K (default cold)")
     ap.add_argument("--pwm-chip", type=int, default=0, help="/sys/class/pwm/pwmchipN")
-    ap.add_argument("--pwm-channel", type=int, default=0, help="0=GPIO12, 1=GPIO13")
+    ap.add_argument("--pwm-channel", type=int, default=None, help="0=GPIO12, 1=GPIO13 (default: from --sensor)")
     ap.add_argument("--hz", type=float, default=20000, help="PWM frequency, Hz")
-    ap.add_argument("--in1", type=int, default=5, help="AIN1 GPIO, -1 = hard-wired")
-    ap.add_argument("--in2", type=int, default=6, help="AIN2 GPIO, -1 = hard-wired")
-    ap.add_argument("--stby", type=int, default=26, help="STBY GPIO, -1 = hard-wired")
+    ap.add_argument("--in1", type=int, default=-1, help="AIN1 GPIO, -1 = hard-wired (default)")
+    ap.add_argument("--in2", type=int, default=-1, help="AIN2 GPIO, -1 = hard-wired (default)")
+    ap.add_argument("--stby", type=int, default=-1, help="STBY GPIO, -1 = hard-wired (default)")
     ap.add_argument("--reverse", action="store_true", help="reverse (swap IN1/IN2)")
     ap.add_argument("--chip", default="/dev/gpiochip0")
-    ap.add_argument("--line", type=int, default=16, help="flow sensor GPIO")
+    ap.add_argument("--line", type=int, default=None, help="flow sensor GPIO (default: from --sensor)")
     ap.add_argument("--bias", default="disabled", choices=["disabled", "pull-up", "pull-down"])
-    ap.add_argument("--k", type=float, default=K_HZ_PER_LPM, help="Hz per L/min (replace after calibration)")
-    ap.add_argument("--window", type=float, default=0.200, help="FIR window, s")
+    ap.add_argument("--k", type=float, default=None,
+                    help="constant K, Hz per L/min (default: from --sensor; replaces the hot K table)")
+    ap.add_argument("--window", type=float, default=0.200, help="FIR time window, s (only with --fir-pulses 0)")
+    ap.add_argument("--fir-pulses", type=int, default=FIR_PULSES, help="FIR over the last N pulse intervals (0 = time window)")
     ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S, help="glitch threshold, s")
     ap.add_argument("--timeout", type=float, default=TIMEOUT_S, help="zero-flow timeout, s")
     ap.add_argument("--out", default=None, help="file name prefix (still saved in data/)")
     args = ap.parse_args()
     if not nums:
         ap.error("give at least one segment, e.g. --pwm1 30 2 --pwm2 60 2")
+    sp = sensor_params(args.sensor, args.line, args.pwm_channel, args.k)
+    args.line, args.pwm_channel, args.k, args.k_table = sp["line"], sp["pwm_channel"], sp["k"], sp["k_table"]
+    used = {p for p in (args.in1, args.in2, args.stby) if p >= 0}
+    if args.line in used:
+        ap.error(f"GPIO{args.line} is both the flow sensor and a driver pin (--in1/--in2/--stby)")
     sched = [tuple(getattr(args, f"pwm{n}")) for n in nums]
     for n, (d, s) in zip(nums, sched):
         if not 0 <= d <= 100:
@@ -441,9 +409,16 @@ def parse_args():
 def main():
     args, sched = parse_args()
     est = FlowEstimator(k_hz_per_lpm=args.k, fir_window_s=args.window,
-                        min_interval_s=args.min_interval, timeout_s=args.timeout)
+                        min_interval_s=args.min_interval, timeout_s=args.timeout,
+                        fir_pulses=args.fir_pulses, k_table=args.k_table)
     tag = "sim" if args.sim else "gpio"
     plan = " → ".join(f"{d:g}%×{s:g}s" for d, s in sched)
+    ktxt = "K table" if args.k_table else f"K={args.k:g}"
+    print(f"Loop {args.sensor}: pump PWM ch{args.pwm_channel} (GPIO{12 + args.pwm_channel}), "
+          f"flow sensor GPIO{args.line}, {ktxt}, glitch threshold {args.min_interval * 1000:g} ms")
+    warn = check_pairing(args.line, args.pwm_channel)
+    if warn:
+        print(warn)
     print(f"Sequence ({tag}): {plan}, total {sum(s for _, s in sched):g} s. Ctrl-C stops the pump")
 
     io = SimIO(args.k) if args.sim else HardwareIO(args)
@@ -470,12 +445,26 @@ def main():
         w.writerow(["t_s", "accepted"])
         w.writerows([[f"{t:.6f}", a] for t, a in edge_log])
 
+    meta = {
+        "time": stamp, "mode": tag, "sensor": args.sensor, "flow_gpio": args.line,
+        "pwm_chip": args.pwm_chip, "pwm_channel": args.pwm_channel, "pwm_hz": args.hz,
+        "k": args.k, "k_table": args.k_table, "fir_pulses": args.fir_pulses, "fir_window_s": args.window,
+        "min_interval_s": args.min_interval, "timeout_s": args.timeout, "bias": args.bias,
+        "in1": args.in1, "in2": args.in2, "stby": args.stby,
+        "schedule": [list(s) for s in sched],
+        "pulses_accepted": est.accepted, "pulses_rejected": est.rejected,
+        "files": [data_csv.name, edge_csv.name],
+    }
+    meta_json = DATA_DIR / f"step_{prefix}.json"
+    meta_json.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
     results = fit_steps(rows, steps)
     print_results(results)
-    plot(rows, steps, results, png, f"Step response — {data_csv.name}", io.extra_name)
-    append_log(stamp, data_csv.name, tag, results)
+    plotted = plot(rows, steps, results, png, f"Step response ({args.sensor}) — {data_csv.name}", io.extra_name)
+    append_log(stamp, data_csv.name, f"{tag}/{args.sensor}", results)
     print(f"Wrote data/{data_csv.name} ({len(rows)} rows), data/{edge_csv.name} ({len(edge_log)} edges), "
-          f"data/{png.name}. Fit results appended to data/{STEP_LOG.name}")
+          + (f"data/{png.name}, " if plotted is not False else "")
+          + f"data/{meta_json.name}. Fit results appended to data/{STEP_LOG.name}")
     print(f"Pulses: {est.accepted} accepted, {est.rejected} dropped as glitches")
 
 

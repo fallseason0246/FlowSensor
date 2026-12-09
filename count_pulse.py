@@ -27,13 +27,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from flow_core import FlowEstimator, NS_PER_S, K_HZ_PER_LPM, MIN_INTERVAL_S
+from flow_core import FlowEstimator, NS_PER_S, MIN_INTERVAL_S, SENSORS, sensor_params, k_from_table
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 LOG_CSV = DATA_DIR / "count_log.csv"
 TICK_S = 0.02        # main loop period: read keys, drain edges
 STATUS_S = 0.25      # status line refresh period
-FACTORY_K = K_HZ_PER_LPM   # nominal K from flow_core, only used to display estimated flow
 
 
 def water_density(t_c):
@@ -253,7 +252,9 @@ def main():
                     help="count time in s (pauses excluded); omit to count until q")
     ap.add_argument("--sim", action="store_true", help="use simulated pulses, no hardware")
     ap.add_argument("--chip", default="/dev/gpiochip0")
-    ap.add_argument("--line", type=int, default=16)
+    ap.add_argument("--sensor", choices=sorted(SENSORS), default="cold",
+                    help="flow sensor preset: GPIO + K used for the displayed flow (cold = GPIO16, hot = GPIO26)")
+    ap.add_argument("--line", type=int, default=None, help="flow sensor GPIO (default: from --sensor)")
     ap.add_argument("--bias", default="disabled",
                     choices=["disabled", "pull-up", "pull-down"])
     ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S, help="glitch threshold, s")
@@ -261,6 +262,8 @@ def main():
     ap.add_argument("--temp", type=float, default=None, help="water temp, C (asked at the end if omitted)")
     ap.add_argument("--out", default=None, help="CSV file name prefix (still saved in data/)")
     args = ap.parse_args()
+    sp = sensor_params(args.sensor, args.line)
+    args.line = sp["line"]
 
     if args.sim:
         src, tag = SimEdgeSource(), "sim"
@@ -297,7 +300,9 @@ def main():
     print(f"Clean pulses  {clean} ({counter.rejected} dropped, threshold {args.min_interval * 1000:g} ms)")
     if counter.paused_edges:
         print(f"Paused pulses {counter.paused_edges} (not counted)")
-    print(f"Mean freq     {freq:.3f} Hz ~ {freq / FACTORY_K * 1000:.1f} mL/min (nominal K={FACTORY_K:g})")
+    k_disp = k_from_table(freq, sp["k_table"]) if sp["k_table"] else sp["k"]
+    print(f"Mean freq     {freq:.3f} Hz ~ {freq / k_disp * 1000:.1f} mL/min "
+          f"({args.sensor} sensor, K={k_disp:.1f}; weigh to check)")
     print(f"CSV           data/{out_csv.name}")
 
     mass = args.mass if args.mass is not None else ask_float("Weighed mass, g (Enter to skip): ")
@@ -321,7 +326,7 @@ def main():
                    q_mean_mlmin=f"{q:.2f}")
     append_log(log)
     print("=" * 44)
-    print(f"Final count (clean): {clean}    raw: {raw}")
+    print(f"Final co unt (clean): {clean}    raw: {raw}")
 
 
 if __name__ == "__main__":
