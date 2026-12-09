@@ -33,7 +33,8 @@ Modes
                (hysteresis between MIX and the one-pump modes, so a pump does not toggle)
     FAULT      both pumps stopped, latched until reset(): latched temperature fault, stale reading,
                T_mix above MIX_MAX_C, a flow loop in FAULT, flow process not reachable
-The PI is frozen while a pump is in PURGE (100 % start-up kick) and for HOLD_S afterwards.
+The PI is frozen while a pump is in PURGE (100 % start-up kick) and for HOLD_S afterwards,
+and for SP_HOLD_S after every setpoint change (the feed-forward makes the step on its own).
 
 Usage
     python3 temp_control.py selftest                                   # logic + closed-loop sim checks
@@ -76,14 +77,17 @@ HERE = Path(__file__).resolve().parent
 DATA_DIR = HERE / "data"
 
 # ======================================================================
-# Settings. KC_NORM / TI_S are a conservative first guess (probe tau ~3 s, dead time ~1 s assumed);
-# replace them with what `temp_control.py step` suggests on the rig.
+# Settings. Retuned on the rig (2026-12): the step test gave dead time ~4.4 s and tau ~4.2 s, and the
+# first guess (KC_NORM 0.8, TI_S 4, SP_TAU_S 3, HOLD_S 2) overshot 1-2 C. The feed-forward alone lands
+# close to the target, so after a setpoint change the PI waits SP_HOLD_S before it acts, and after a pump
+# start (PURGE) it waits HOLD_S while the cold water standing in the pipes is flushed out.
 # ======================================================================
 PERIOD_S = 0.2           # 5 Hz
-KC_NORM = 0.8            # Kc * (T_hot - T_cold): ratio change per unit of (error / span)
-TI_S = 4.0               # integral time, s
-SP_TAU_S = 3.0           # setpoint filter for the PI (~ probe time constant)
-HOLD_S = 2.0             # PI frozen this long after the last PURGE ends
+KC_NORM = 0.6            # Kc * (T_hot - T_cold): ratio change per unit of (error / span)
+TI_S = 5.0               # integral time, s
+SP_TAU_S = 5.0           # setpoint filter for the PI (~ probe time constant)
+HOLD_S = 12.0            # PI frozen this long after the last PURGE ends
+SP_HOLD_S = 10.0         # after a setpoint change: feed-forward only this long (~ dead time + tau), then PI
 INTEG_MAX = 0.3          # |integral| limit, in ratio units
 SPAN_MIN_C = 3.0         # T_hot - T_cold below this: warn, and use this span in the math
 T_SET_MIN_C, T_SET_MAX_C = 10.0, 45.0
@@ -112,6 +116,7 @@ class TempLoopConfig:
     ti_s: float = TI_S
     sp_tau_s: float = SP_TAU_S
     hold_s: float = HOLD_S
+    sp_hold_s: float = SP_HOLD_S
     integ_max: float = INTEG_MAX
     span_min_c: float = SPAN_MIN_C
     t_set_min_c: float = T_SET_MIN_C
@@ -144,6 +149,8 @@ class TempLoop:
         self.r = 0.0
         self.r_ff = 0.0
         self.e = 0.0
+        self.sp_prev = float("nan")
+        self.sp_hold = 0.0
 
     def ratio_bounds(self, q_total: float) -> Tuple[float, float]:
         """Range of r that keeps both pumps inside their flow range at this total flow."""
@@ -166,6 +173,7 @@ class TempLoop:
         self.mode = "COLD_ONLY" if r_ff < lo / 2 else "HOT_ONLY" if r_ff > (1 + hi) / 2 else "MIX"
         self.pi.integ = 0.0
         self.t_sp_f = t_mix if _ok(t_mix) else t_set
+        self.sp_prev, self.sp_hold = t_set, 0.0
 
     def update(self, t_set: float, q_total: float, t_hot: float, t_cold: float, t_mix: float,
                pi_enabled: bool) -> Tuple[float, float]:
@@ -173,6 +181,14 @@ class TempLoop:
         span = max(t_hot - t_cold, cfg.span_min_c)
         r_ff = (t_set - t_cold) / span
         lo, hi = self.ratio_bounds(q_total)
+
+        # setpoint change: the feed-forward does the step, the PI waits until the outlet has responded
+        if t_set != self.sp_prev:
+            if _ok(self.sp_prev):
+                self.sp_hold = cfg.sp_hold_s
+            self.sp_prev = t_set
+        sp_holding = self.sp_hold > 0
+        self.sp_hold = max(0.0, self.sp_hold - cfg.period_s)
 
         # one-pump modes with hysteresis: leave MIX at halfway to the bound, come back at the bound
         prev = self.mode
@@ -204,7 +220,7 @@ class TempLoop:
         self.pi.kc = cfg.kc_norm / span
         self.pi.ti = cfg.ti_s
         self.pi.u_min, self.pi.u_max = lo, hi
-        if pi_enabled and _ok(t_mix):
+        if pi_enabled and not sp_holding and _ok(t_mix):
             r = self.pi.update(self.t_sp_f, t_mix, ff)
             self.e = t_set - t_mix
         else:                                   # frozen: feed-forward + the integral we have
